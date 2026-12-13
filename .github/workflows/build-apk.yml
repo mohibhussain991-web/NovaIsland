@@ -1,0 +1,236 @@
+name: Build Neon Strike APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Find and validate Neon Strike source (ZIP or folder)
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib, os, re, stat, sys, tempfile, zipfile
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          workspace = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          ignore = {'.git', '.github', '.gradle', 'build', 'output', 'node_modules', '__MACOSX'}
+          required = ('app/src/main/AndroidManifest.xml', 'app/src/main/java/com/neonstrike/game/MainActivity.kt', 'app/src/main/java/com/neonstrike/game/Online.kt', 'app/src/main/java/com/neonstrike/game/Updates.kt', 'app/src/main/res/xml/update_paths.xml')
+          def version(script):
+              if not re.search(r'applicationId\s*=?\s*["\']com\.neonstrike\.game["\']', script):
+                  return 0
+              match = re.search(r'\bversionCode\s*=?\s*(\d+)', script)
+              return int(match.group(1)) if match else 0
+
+          def walk(root):
+              for folder, dirs, files in os.walk(root):
+                  dirs[:] = sorted(d for d in dirs if d not in ignore)
+                  yield Path(folder), files
+
+          def projects(root):
+              for folder, files in walk(root):
+                  if not {'settings.gradle', 'settings.gradle.kts'}.intersection(files):
+                      continue
+                  if not {'build.gradle', 'build.gradle.kts'}.intersection(files):
+                      continue
+                  for name in ('app/build.gradle.kts', 'app/build.gradle'):
+                      script = folder / name
+                      if script.is_file():
+                          code = version(script.read_text(encoding='utf-8'))
+                          if code >= 4 and all((folder / f).is_file() for f in required):
+                              yield code, folder.resolve()
+                          break
+
+          candidates = [(v, 1, p) for v, p in projects(workspace)]
+          # Inspect source ZIPs even when an older extracted project is present.
+          for folder, files in walk(workspace):
+              for name in sorted(files):
+                  if not name.lower().endswith('.zip'):
+                      continue
+                  archive_path = folder / name
+                  try:
+                      with zipfile.ZipFile(archive_path) as archive:
+                          names = set(archive.namelist())
+                          roots = []
+                          for member in sorted(names):
+                              for suffix in ('app/build.gradle.kts', 'app/build.gradle'):
+                                  if member == suffix or member.endswith('/' + suffix):
+                                      prefix = member[:-len(suffix)]
+                                      if not any(prefix + s in names for s in ('settings.gradle.kts','settings.gradle')):
+                                          continue
+                                      if archive.getinfo(member).file_size > 1000000:
+                                          continue
+                                      code = version(archive.read(member).decode('utf-8'))
+                                      if code >= 4 and all(prefix + f in names for f in required):
+                                          roots.append(code)
+                          if not roots:
+                              continue
+                          if candidates and max(roots) < max(c[0] for c in candidates):
+                              continue
+                          entries = archive.infolist()
+                          if sum(e.file_size for e in entries) > 512 * 1024 * 1024:
+                              sys.exit('::error::Neon Strike source ZIP exceeds extraction limit.')
+                          destination = Path(tempfile.mkdtemp(prefix='neon-source-', dir=os.environ['RUNNER_TEMP'])).resolve()
+                          for e in entries:
+                              target = (destination / e.filename).resolve()
+                              if not target.is_relative_to(destination) or stat.S_ISLNK(e.external_attr >> 16):
+                                  sys.exit('::error::Unsafe source ZIP entry.')
+                          archive.extractall(destination)
+                          candidates.extend((v, 0, p) for v, p in projects(destination))
+                          print('Inspected source ZIP:', archive_path.relative_to(workspace))
+                  except (zipfile.BadZipFile, UnicodeError, OSError) as exc:
+                      print('Skipping unreadable ZIP:', archive_path.name, str(exc))
+          if not candidates:
+              sys.exit('::error::No complete Neon Strike v0.4+ project found. Upload the source ZIP (not the APK) or the extracted source folder.')
+          newest = max(c[0] for c in candidates)
+          preferred = max(c[1] for c in candidates if c[0] == newest)
+          matches = sorted({p for v, priority, p in candidates if v == newest and priority == preferred})
+          def fingerprint(p):
+              digest = hashlib.sha256()
+              paths = [p / x for x in ('build.gradle.kts','build.gradle','settings.gradle.kts','settings.gradle','gradle.properties','app/build.gradle.kts','app/build.gradle','app/google-services.json')]
+              paths.extend(f for f in (p/'app/src').rglob('*') if f.is_file())
+              for f in sorted(set(paths)):
+                  if f.is_file():
+                      digest.update(str(f.relative_to(p)).encode()); digest.update(b'\0'); digest.update(hashlib.sha256(f.read_bytes()).digest())
+              return digest.hexdigest()
+          if len(matches)>1 and len({fingerprint(p) for p in matches})>1:
+              sys.exit('::error::Multiple different Neon Strike projects have the same newest versionCode. Keep one source copy.')
+          project = min(matches, key=lambda p: (len(p.parts), str(p)))
+          for f in (project/'app/src/main').rglob('*.xml'):
+              ET.parse(f)
+          print(f'Using Neon Strike versionCode {newest}: {project}')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
+              env.write(f'NEON_PROJECT_DIR={project}\n')
+              env.write(f'NEON_VERSION_CODE={newest}\n')
+          PYTHON
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Check preinstalled Android SDK
+        id: sdk
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sdk in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" /usr/local/lib/android/sdk; do
+            if [[ -n "$sdk" && -f "$sdk/platforms/android-35/android.jar" && -x "$sdk/build-tools/34.0.0/apksigner" && -x "$sdk/build-tools/34.0.0/aapt" && -f "$sdk/licenses/android-sdk-license" ]]; then
+              echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+              echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+              echo 'ready=true' >> "$GITHUB_OUTPUT"
+              echo "Using preinstalled SDK: $sdk"
+              exit 0
+            fi
+          done
+          echo 'ready=false' >> "$GITHUB_OUTPUT"
+
+      - name: Install Android SDK when missing
+        if: steps.sdk.outputs.ready != 'true'
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platform-tools platforms;android-35 build-tools;34.0.0'
+          accept-android-sdk-licenses: 'true'
+
+      - name: Verify Java, Gradle and Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          gradle --version
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -x "$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          test -x "$ANDROID_HOME/build-tools/34.0.0/aapt"
+          # Ensure Gradle uses the SDK on this runner, not a local machine's path.
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$NEON_PROJECT_DIR/local.properties"
+
+      - name: Compile, sign and verify APK
+        id: apk
+        env:
+          NEON_KEYSTORE_B64: ${{ secrets.NEON_KEYSTORE_B64 }}
+          NEON_KEYSTORE_PASSWORD: ${{ secrets.NEON_KEYSTORE_PASSWORD }}
+          NEON_KEY_ALIAS: ${{ secrets.NEON_KEY_ALIAS }}
+          NEON_KEY_PASSWORD: ${{ secrets.NEON_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$NEON_PROJECT_DIR"
+          output="$RUNNER_TEMP/neonstrike-artifacts"
+          mkdir -p "$output"
+          if [[ -n "${NEON_KEYSTORE_B64:-}${NEON_KEYSTORE_PASSWORD:-}${NEON_KEY_ALIAS:-}${NEON_KEY_PASSWORD:-}" ]]; then
+            : "${NEON_KEYSTORE_B64:?Missing NEON_KEYSTORE_B64}"
+            : "${NEON_KEYSTORE_PASSWORD:?Missing NEON_KEYSTORE_PASSWORD}"
+            : "${NEON_KEY_ALIAS:?Missing NEON_KEY_ALIAS}"
+            : "${NEON_KEY_PASSWORD:?Missing NEON_KEY_PASSWORD}"
+            export NEON_KEYSTORE_PATH="$RUNNER_TEMP/neon-signing.jks"
+            umask 077
+            trap 'rm -f "$NEON_KEYSTORE_PATH"' EXIT
+            printf '%s' "$NEON_KEYSTORE_B64" | base64 --decode > "$NEON_KEYSTORE_PATH"
+            keytool -list -keystore "$NEON_KEYSTORE_PATH" -storepass:env NEON_KEYSTORE_PASSWORD -alias "$NEON_KEY_ALIAS" >/dev/null
+            variant=Release
+            apk=NeonStrike.apk
+          else
+            variant=Debug
+            apk=NeonStrike-TEST-only.apk
+            echo '::warning::No signing secrets configured: this APK is for testing only. A persistent key is required before distributing the first update-ready build.'
+          fi
+          # Compile first; lint is reported separately so it cannot hide a successfully built APK.
+          gradle --no-daemon --stacktrace ":app:assemble$variant"
+          cp "app/build/outputs/apk/${variant,,}/app-${variant,,}.apk" "$output/$apk"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$output/$apk" | tee "$output/signing-certificate.txt"
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$output/$apk" > "$output/apk-info.txt"
+          grep -F "package: name='com.neonstrike.game' versionCode='$NEON_VERSION_CODE'" "$output/apk-info.txt"
+          (cd "$output" && sha256sum "$apk" > SHA256SUMS.txt)
+          printf 'variant=%s\n' "$variant" >> "$GITHUB_OUTPUT"
+          printf 'APK built: `%s` (version code %s, %s).\n' "$apk" "$NEON_VERSION_CODE" "$variant" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$variant" == Debug ]]; then
+            echo 'TEST ONLY: configure all four signing secrets before distributing an auto-update-ready APK.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload verified APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: NeonStrike-Android
+          path: ${{ runner.temp }}/neonstrike-artifacts/*
+          if-no-files-found: error
+
+      - name: Android lint diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$NEON_PROJECT_DIR"
+          variant='${{ steps.apk.outputs.variant }}'
+          reports="$RUNNER_TEMP/neonstrike-lint"
+          mkdir -p "$reports"
+          if gradle --no-daemon --stacktrace ":app:lint$variant" 2>&1 | tee "$reports/lint.log"; then
+            echo 'Android lint passed.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '::warning::Android lint reported issues. The verified APK artifact is available; review the lint diagnostics before distribution.'
+            echo 'Android lint did not pass. Review the separate NeonStrike-Lint artifact before distributing.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          find app/build/reports -maxdepth 1 -type f -name 'lint-results*' -exec cp {} "$reports/" \; 2>/dev/null || true
+
+      - name: Upload lint diagnostics
+        if: always() && steps.apk.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: NeonStrike-Lint
+          path: ${{ runner.temp }}/neonstrike-lint/*
+          if-no-files-found: warn
